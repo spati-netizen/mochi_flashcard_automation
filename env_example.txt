@@ -1,0 +1,9 @@
+# Mochi Deck Configuration
+# Copy this file to .env and fill in your actual values
+
+# Optional: only needed for CLI/scripts (python -c, add_cards_from_excel_file).
+# The Streamlit app asks for the API key in the browser instead.
+MOCHI_API_KEY=
+
+# Optional: Path to your Excel file (defaults to data/cards_to_import.xlsx)
+EXCEL_FILE_PATH=data/cards_to_import.xlsx
