@@ -2,6 +2,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 import pandas as pd
 import time
+import unicodedata
 from config import Config
 
 MOCHI_CARDS_URL = "https://app.mochi.cards/api/cards/"
@@ -46,7 +47,12 @@ def normalize_word_key(text):
     """Normalize text for comparing vocabulary across Excel and Mochi."""
     if text is None or (isinstance(text, float) and pd.isna(text)):
         return ""
-    return " ".join(str(text).split())
+    normalized = unicodedata.normalize("NFKC", str(text))
+    # Strip invisible formatting/control chars and normalize spacing.
+    normalized = "".join(
+        ch for ch in normalized if unicodedata.category(ch) not in {"Cf", "Cc"}
+    )
+    return " ".join(normalized.split()).casefold()
 
 
 def _get_card_field(card, *keys):
@@ -66,6 +72,16 @@ def extract_primary_word_from_card(card):
     fields = _get_card_field(card, "fields", "~:fields") or {}
     if not isinstance(fields, dict):
         return None
+
+    # Prefer template-specific source field if present.
+    original_word_field = fields.get("original_word") or fields.get("~:original_word")
+    if isinstance(original_word_field, dict):
+        val = original_word_field.get("value") or original_word_field.get("~:value")
+        if val is not None and str(val).strip():
+            return str(val)
+    elif original_word_field is not None and str(original_word_field).strip():
+        return str(original_word_field)
+
     name_field = fields.get("name") or fields.get("~:name")
     if isinstance(name_field, dict):
         val = name_field.get("value") or name_field.get("~:value")
@@ -204,7 +220,7 @@ def add_cards_from_dataframe(df, deck_id, progress_callback=None, api_key=None):
     results = []
     total_cards = len(df)
 
-    for index, row in df.iterrows():
+    for processed_count, (index, row) in enumerate(df.iterrows(), start=1):
         payload = create_card_payload(row, deck_id)
         success, message = add_single_card(payload, api_key=api_key)
 
@@ -217,7 +233,7 @@ def add_cards_from_dataframe(df, deck_id, progress_callback=None, api_key=None):
         results.append(result)
 
         if progress_callback:
-            progress_callback(index + 1, total_cards, result)
+            progress_callback(processed_count, total_cards, result)
 
         # Small delay to respect rate limits
         if not success and "Rate limit" in message:

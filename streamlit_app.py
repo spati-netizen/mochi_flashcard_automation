@@ -140,13 +140,14 @@ elif uploaded_file is not None and deck_id:
 
         st.success(f"✅ File uploaded successfully! Found {len(df)} cards to import.")
 
-        st.subheader("🔍 Check for words already in this deck")
+        st.subheader("🔍 Checking for words already in this deck")
         st.caption(
             "Loads all cards from the deck you entered and compares `original_word` "
-            "(trimmed, normalized spaces) to what Mochi stores on each card."
+            "(Unicode-normalized, case-insensitive, normalized spaces) to what Mochi "
+            "stores on each card."
         )
 
-        if st.button("Check deck for existing words", type="secondary"):
+        if st.session_state.get("dup_indices") is None and not st.session_state.get("dup_check_error"):
             st.session_state.pop("dup_check_error", None)
             try:
                 with st.spinner("Fetching cards from Mochi…"):
@@ -197,7 +198,9 @@ elif uploaded_file is not None and deck_id:
         else:
             st.dataframe(preview.head(10), use_container_width=True)
             if len(df) > 10:
-                st.info(f"Showing first 10 rows. Total cards: {len(df)} — run the deck check to see the full table with highlights.")
+                st.info(
+                    f"Showing first 10 rows while deck check loads. Total cards: {len(df)}."
+                )
 
         if dup_indices is not None and dup_indices:
             st.subheader("Duplicates — choose Skip or Add for each")
@@ -219,8 +222,7 @@ elif uploaded_file is not None and deck_id:
 
         if not can_import:
             st.warning(
-                "Run **Check deck for existing words** once before importing so we know "
-                "which rows are new and which already exist."
+                "Please wait for the automatic deck check to finish before importing."
             )
 
         if st.button("🚀 Import cards to Mochi deck", type="primary", disabled=not can_import):
