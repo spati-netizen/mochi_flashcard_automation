@@ -1274,5 +1274,5 @@ watchmedo = ["PyYAML (>=3.10)"]
 
 [metadata]
 lock-version = "2.1"
-python-versions = ">=3.10,<3.13"
-content-hash = "e5350615794b16a5f449b2a7f3e88a4359e69ae06537dc91ac87c66b3c0a0a7b"
+python-versions = ">=3.10,<3.15"
+content-hash = "d5c3f35e66f2431402b1f8c2c2a84e03bec94f218f63250c43fd49a529b97aab"
