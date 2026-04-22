@@ -1,4 +1,5 @@
 import hashlib
+import html
 from io import BytesIO
 
 import streamlit as st
@@ -7,7 +8,7 @@ import pandas as pd
 from app import (
     add_cards_from_dataframe,
     build_word_set_from_deck_cards,
-    duplicate_row_indices,
+    find_duplicate_matches,
     fetch_all_cards_in_deck,
     validate_excel_columns,
     validate_mochi_api_key,
@@ -21,6 +22,51 @@ st.set_page_config(
 
 st.title("📚 Mochi Deck Flashcard Importer")
 st.markdown("Upload an Excel file to add flashcards to your Mochi deck automatically.")
+
+
+def render_wrapped_table(df_table):
+    """Render a table with guaranteed wrapped multiline cell content."""
+    if df_table.empty:
+        st.dataframe(df_table, use_container_width=True, hide_index=True)
+        return
+
+    columns_html = "".join(
+        f"<th>{html.escape(str(col))}</th>" for col in df_table.columns
+    )
+    rows_html = ""
+    for _, row in df_table.iterrows():
+        cells = []
+        for col in df_table.columns:
+            value = "" if pd.isna(row[col]) else str(row[col])
+            escaped = html.escape(value).replace("\n", "<br>")
+            cells.append(f"<td>{escaped}</td>")
+        rows_html += f"<tr>{''.join(cells)}</tr>"
+
+    table_html = f"""
+    <style>
+      .preview-wrap-table {{
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+      }}
+      .preview-wrap-table th, .preview-wrap-table td {{
+        border: 1px solid rgba(49, 51, 63, 0.2);
+        padding: 8px;
+        vertical-align: top;
+        text-align: left;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }}
+      .preview-wrap-table th {{
+        background: rgba(49, 51, 63, 0.08);
+      }}
+    </style>
+    <table class="preview-wrap-table">
+      <thead><tr>{columns_html}</tr></thead>
+      <tbody>{rows_html}</tbody>
+    </table>
+    """
+    st.markdown(table_html, unsafe_allow_html=True)
 
 # Sidebar with information
 st.sidebar.header("ℹ️ Information")
@@ -65,6 +111,7 @@ if api_session_key:
     if st.button("Change API key", type="secondary"):
         st.session_state.pop("mochi_api_key", None)
         st.session_state.pop("dup_indices", None)
+        st.session_state.pop("dup_matches", None)
         st.session_state.pop("dup_check_error", None)
         st.session_state.pop("dup_deck_card_count", None)
         for k in list(st.session_state.keys()):
@@ -128,6 +175,7 @@ elif uploaded_file is not None and deck_id:
         if st.session_state.get("mochi_file_sig") != file_sig:
             st.session_state.mochi_file_sig = file_sig
             st.session_state.pop("dup_indices", None)
+            st.session_state.pop("dup_matches", None)
             st.session_state.pop("dup_check_error", None)
             for k in list(st.session_state.keys()):
                 if k.startswith("dup_choice_"):
@@ -136,6 +184,7 @@ elif uploaded_file is not None and deck_id:
         if st.session_state.get("mochi_deck_id") != deck_id.strip():
             st.session_state.mochi_deck_id = deck_id.strip()
             st.session_state.pop("dup_indices", None)
+            st.session_state.pop("dup_matches", None)
             st.session_state.pop("dup_check_error", None)
 
         st.success(f"✅ File uploaded successfully! Found {len(df)} cards to import.")
@@ -143,8 +192,9 @@ elif uploaded_file is not None and deck_id:
         st.subheader("🔍 Checking for words already in this deck")
         st.caption(
             "Loads all cards from the deck you entered and compares `original_word` "
-            "(Unicode-normalized, case-insensitive, normalized spaces) to what Mochi "
-            "stores on each card."
+            "(Unicode-normalized, case-insensitive, normalized spaces). "
+            "It also tokenizes existing sentence cards, so a single uploaded word can "
+            "match a word inside an existing sentence."
         )
 
         if st.session_state.get("dup_indices") is None and not st.session_state.get("dup_check_error"):
@@ -155,11 +205,14 @@ elif uploaded_file is not None and deck_id:
                         deck_id.strip(), api_key=mochi_api_key
                     )
                     word_set = build_word_set_from_deck_cards(cards)
-                    st.session_state.dup_indices = duplicate_row_indices(df, word_set)
+                    dup_matches = find_duplicate_matches(df, word_set)
+                    st.session_state.dup_matches = dup_matches
+                    st.session_state.dup_indices = list(dup_matches.keys())
                     st.session_state.dup_deck_card_count = len(cards)
             except Exception as exc:
                 st.session_state.dup_check_error = str(exc)
                 st.session_state.pop("dup_indices", None)
+                st.session_state.pop("dup_matches", None)
 
         if st.session_state.get("dup_check_error"):
             st.error(f"Could not read deck from Mochi: {st.session_state.dup_check_error}")
@@ -178,23 +231,44 @@ elif uploaded_file is not None and deck_id:
         preview = df.copy()
         if dup_indices is not None:
             dup_set = set(dup_indices)
-            preview.insert(
-                0,
-                "Deck status",
-                [
-                    "Already in deck" if idx in dup_set else "New"
-                    for idx in df.index
-                ],
-            )
+            dup_matches = st.session_state.get("dup_matches", {})
 
-            def _highlight_duprows(row):
-                styles = [""] * len(row)
-                if row.name in dup_set:
-                    return ["background-color: #fff3cd"] * len(row)
-                return styles
+            st.markdown("### Duplicates")
+            dup_rows = df.loc[dup_indices].copy() if dup_indices else df.iloc[0:0].copy()
+            if dup_rows.empty:
+                st.info("No duplicate words found.")
+            else:
+                duplicate_table = pd.DataFrame(index=dup_rows.index)
+                duplicate_table["Deck status"] = "Already in deck"
+                duplicate_table["New card info"] = dup_rows.apply(
+                    lambda row: "\n".join(
+                        [
+                            str(row.get("original_word", "")),
+                            str(row.get("original_ex", "")),
+                            str(row.get("eng_word", "")),
+                            str(row.get("eng_ex", "")),
+                        ]
+                    ),
+                    axis=1,
+                )
+                duplicate_table["Existing card info"] = dup_rows.index.map(
+                    lambda idx: "\n".join(
+                        [
+                            str(dup_matches.get(idx, {}).get("existing_card", {}).get("original_word", "")),
+                            str(dup_matches.get(idx, {}).get("existing_card", {}).get("original_ex", "")),
+                            str(dup_matches.get(idx, {}).get("existing_card", {}).get("eng_word", "")),
+                            str(dup_matches.get(idx, {}).get("existing_card", {}).get("eng_ex", "")),
+                        ]
+                    )
+                )
+                duplicate_table = duplicate_table.reset_index(drop=True)
+                render_wrapped_table(duplicate_table)
 
-            styled = preview.style.apply(_highlight_duprows, axis=1)
-            st.dataframe(styled, use_container_width=True, height=min(420, 40 + 36 * min(len(preview), 15)))
+            st.markdown("### New words")
+            new_rows = df.loc[[idx for idx in df.index if idx not in dup_set]].copy()
+            new_rows.insert(0, "Deck status", "New")
+            new_rows = new_rows.reset_index(drop=True)
+            render_wrapped_table(new_rows)
         else:
             st.dataframe(preview.head(10), use_container_width=True)
             if len(df) > 10:

@@ -3,6 +3,7 @@ from requests.auth import HTTPBasicAuth
 import pandas as pd
 import time
 import unicodedata
+import re
 from config import Config
 
 MOCHI_CARDS_URL = "https://app.mochi.cards/api/cards/"
@@ -55,6 +56,17 @@ def normalize_word_key(text):
     return " ".join(normalized.split()).casefold()
 
 
+def tokenize_word_key(text):
+    """
+    Tokenize normalized text into word-like tokens.
+    Keeps internal apostrophes/hyphens in tokens (e.g., d'r, anti-stress).
+    """
+    key = normalize_word_key(text)
+    if not key:
+        return []
+    return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", key, flags=re.UNICODE)
+
+
 def _get_card_field(card, *keys):
     for k in keys:
         if k in card:
@@ -63,6 +75,18 @@ def _get_card_field(card, *keys):
         if alt in card:
             return card[alt]
     return None
+
+
+def _extract_field_value(fields, *keys):
+    for key in keys:
+        value = fields.get(key) or fields.get(f"~:{key}")
+        if isinstance(value, dict):
+            inner = value.get("value") or value.get("~:value")
+            if inner is not None and str(inner).strip():
+                return str(inner)
+        elif value is not None and str(value).strip():
+            return str(value)
+    return ""
 
 
 def extract_primary_word_from_card(card):
@@ -94,6 +118,22 @@ def extract_primary_word_from_card(card):
     if content is not None and str(content).strip():
         return str(content).strip()
     return None
+
+
+def extract_card_info_from_card(card):
+    """
+    Extract template-like display fields from an existing Mochi card.
+    """
+    fields = _get_card_field(card, "fields", "~:fields") or {}
+    if not isinstance(fields, dict):
+        fields = {}
+
+    return {
+        "original_word": extract_primary_word_from_card(card) or "",
+        "original_ex": _extract_field_value(fields, "original_ex", "Ny3fE0mO"),
+        "eng_word": _extract_field_value(fields, "eng_word", "E4ReTkL4"),
+        "eng_ex": _extract_field_value(fields, "eng_ex", "v47LK0Gw"),
+    }
 
 
 def fetch_all_cards_in_deck(deck_id, api_key=None, limit=100, pause_sec=0.05):
@@ -133,28 +173,76 @@ def fetch_all_cards_in_deck(deck_id, api_key=None, limit=100, pause_sec=0.05):
 
 
 def build_word_set_from_deck_cards(cards):
-    """Set of normalized words already present on cards in the deck."""
-    words = set()
+    """
+    Build lookup sets from deck cards:
+      - exact_words: normalized full `original_word`/front values
+      - token_words: tokenized words extracted from those values
+      - exact_to_card/token_to_card: representative existing card info for display
+    """
+    exact_words = set()
+    token_words = set()
+    exact_to_card = {}
+    token_to_card = {}
     for card in cards:
         w = extract_primary_word_from_card(card)
         if w is None:
             continue
+        card_info = extract_card_info_from_card(card)
         key = normalize_word_key(w)
         if key:
-            words.add(key)
-    return words
+            exact_words.add(key)
+            exact_to_card.setdefault(key, card_info)
+            for token in tokenize_word_key(key):
+                token_words.add(token)
+                token_to_card.setdefault(token, card_info)
+    return {
+        "exact_words": exact_words,
+        "token_words": token_words,
+        "exact_to_card": exact_to_card,
+        "token_to_card": token_to_card,
+    }
 
 
-def duplicate_row_indices(df, existing_word_set):
+def find_duplicate_matches(df, existing_word_lookup):
     """
-    Return a list of DataFrame index labels where original_word matches an existing deck word.
+    Return mapping: row index -> match metadata against existing deck cards.
     """
-    dup = []
+    exact_words = existing_word_lookup.get("exact_words", set())
+    token_words = existing_word_lookup.get("token_words", set())
+    exact_to_card = existing_word_lookup.get("exact_to_card", {})
+    token_to_card = existing_word_lookup.get("token_to_card", {})
+
+    matches = {}
     for idx, row in df.iterrows():
         key = normalize_word_key(row.get("original_word"))
-        if key and key in existing_word_set:
-            dup.append(idx)
-    return dup
+        if not key:
+            continue
+
+        if key in exact_words:
+            matches[idx] = {
+                "matched_by": "exact",
+                "matched_token": key,
+                "existing_card": exact_to_card.get(key, {}),
+            }
+            continue
+
+        row_tokens = tokenize_word_key(key)
+        for token in row_tokens:
+            if token in exact_words or token in token_words:
+                matches[idx] = {
+                    "matched_by": "token",
+                    "matched_token": token,
+                    "existing_card": exact_to_card.get(token, token_to_card.get(token, {})),
+                }
+                break
+    return matches
+
+
+def duplicate_row_indices(df, existing_word_lookup):
+    """
+    Return DataFrame index labels where `original_word` appears to already exist in deck.
+    """
+    return list(find_duplicate_matches(df, existing_word_lookup).keys())
 
 
 def validate_excel_columns(df):
